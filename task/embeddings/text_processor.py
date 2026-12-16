@@ -38,6 +38,28 @@ class TextProcessor:
     #   - save (insert) embeddings and chunks to DB
     #       hint 1: embeddings should be saved as string list
     #       hint 2: embeddings string list should be casted to vector ({embeddings}::vector)
+    def process_text_file(self, file_name: str, chunk_size: int, overlap: int, dimensions: int, truncate_table: bool):
+        """Process text file and store embeddings in DB"""
+        if truncate_table:
+            with self._get_connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("TRUNCATE TABLE vectors")
+                    conn.commit()
+
+        with open(file_name, 'r', encoding='utf-8') as f:
+            text = f.read()
+
+        chunks = chunk_text(text, chunk_size, overlap)
+        embeddings = [self.embeddings_client.get_embedding(chunk, dimensions) for chunk in chunks]
+
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                for chunk, embedding in zip(chunks, embeddings):
+                    cur.execute(
+                        "INSERT INTO vectors (text, embedding) VALUES (%s, %s::vector)",
+                        (chunk, str(embedding))
+                    )
+                conn.commit()
 
 
 
@@ -52,4 +74,24 @@ class TextProcessor:
     #     hint 3: You need to extract `text` from `vectors` table
     #     hint 4: You need to filter distance in WHERE clause
     #     hint 5: To get top k use `limit`
+    def search(self, search_mode: str, user_request: str, top_k: int, min_score: float, dimensions: int):
+        """Search for relevant context in DB based on user request"""
+        query_embedding = self.embeddings_client.get_embedding(user_request, dimensions)
+
+        distance_operator = "<->" if search_mode == TextProcessor.EUCLIDIAN_DISTANCE else "<=>"
+
+        with self._get_connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"""
+                    SELECT text
+                    FROM vectors
+                    WHERE embedding {distance_operator} %s <= %s
+                    ORDER BY embedding {distance_operator} %s
+                    LIMIT %s
+                    """,
+                    (query_embedding, min_score, query_embedding, top_k)
+                )
+                results = cur.fetchall()
+        return [row[0] for row in results]
 

@@ -1,7 +1,7 @@
 from enum import StrEnum
+from pathlib import Path
 
 import psycopg2
-from psycopg2.extras import RealDictCursor
 
 from task.embeddings.embeddings_client import DialEmbeddingsClient
 from task.utils.text import chunk_text
@@ -29,56 +29,33 @@ class TextProcessor:
             password=self.db_config['password']
         )
 
-    #TODO:
-    # provide method `process_text_file` that will:
-    #   - apply file name, chunk size, overlap, dimensions and bool of the table should be truncated
-    #   - truncate table with vectors if needed
-    #   - load content from file and generate chunks (in `utils.text` present `chunk_text` that will help do that)
-    #   - generate embeddings from chunks
-    #   - save (insert) embeddings and chunks to DB
-    #       hint 1: embeddings should be saved as string list
-    #       hint 2: embeddings string list should be casted to vector ({embeddings}::vector)
     def process_text_file(self, file_name: str, chunk_size: int, overlap: int, dimensions: int, truncate_table: bool):
         """Process text file and store embeddings in DB"""
-        if truncate_table:
-            with self._get_connection() as conn:
-                with conn.cursor() as cur:
-                    cur.execute("TRUNCATE TABLE vectors")
-                    conn.commit()
-
-        with open(file_name, 'r', encoding='utf-8') as f:
-            text = f.read()
-
+        path = Path(file_name)
+        text = path.read_text(encoding="utf-8")
         chunks = chunk_text(text, chunk_size, overlap)
-        embeddings = [self.embeddings_client.get_embedding(chunk, dimensions) for chunk in chunks]
+        embeddings = self.embeddings_client.get_embeddings(chunks, dimensions) if chunks else {}
 
         with self._get_connection() as conn:
             with conn.cursor() as cur:
-                for chunk, embedding in zip(chunks, embeddings):
+                if truncate_table:
+                    cur.execute("TRUNCATE TABLE vectors")
+                for index, chunk in enumerate(chunks):
+                    embedding = embeddings[index]
                     cur.execute(
-                        "INSERT INTO vectors (text, embedding) VALUES (%s, %s::vector)",
-                        (chunk, str(embedding))
+                        """
+                        INSERT INTO vectors (document_name, text, embedding)
+                        VALUES (%s, %s, %s::vector)
+                        """,
+                        (path.name, chunk, str(embedding)),
                     )
-                conn.commit()
 
-
-
-
-    #TODO:
-    # provide method `search` that will:
-    #   - apply search mode, user request, top k for search, min score threshold and dimensions
-    #   - generate embeddings from user request
-    #   - search in DB relevant context
-    #     hint 1: to search it in DB you need to create just regular select query
-    #     hint 2: Euclidean distance `<->`, Cosine distance `<=>`
-    #     hint 3: You need to extract `text` from `vectors` table
-    #     hint 4: You need to filter distance in WHERE clause
-    #     hint 5: To get top k use `limit`
     def search(self, search_mode: str, user_request: str, top_k: int, min_score: float, dimensions: int):
         """Search for relevant context in DB based on user request"""
-        query_embedding = self.embeddings_client.get_embedding(user_request, dimensions)
-
-        distance_operator = "<->" if search_mode == TextProcessor.EUCLIDIAN_DISTANCE else "<=>"
+        mode = SearchMode(search_mode)
+        distance_operator = "<->" if mode == SearchMode.EUCLIDIAN_DISTANCE else "<=>"
+        query_embedding = self.embeddings_client.get_embeddings([user_request], dimensions)[0]
+        embedding_value = str(query_embedding)
 
         with self._get_connection() as conn:
             with conn.cursor() as cur:
@@ -90,7 +67,7 @@ class TextProcessor:
                     ORDER BY embedding {distance_operator} %s
                     LIMIT %s
                     """,
-                    (query_embedding, min_score, query_embedding, top_k)
+                    (embedding_value, min_score, embedding_value, top_k)
                 )
                 results = cur.fetchall()
         return [row[0] for row in results]
